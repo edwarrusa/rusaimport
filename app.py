@@ -3,7 +3,7 @@ import io
 import os
 from datetime import datetime
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response, session, g
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response, session, g, send_file
 from sqlalchemy import func, text
 from models import (
     db,
@@ -30,6 +30,8 @@ database_url = os.environ.get("DATABASE_URL", "").strip()
 if database_url.startswith("postgres://"):
     database_url = database_url.replace("postgres://", "postgresql://", 1)
 
+ACTIVE_SQLITE_PATH = None
+
 if not database_url:
     default_sqlite_path = os.path.join(BASE_DIR, "rusaimport.db")
     if os.path.isdir("/var/data") and os.access("/var/data", os.W_OK):
@@ -38,10 +40,11 @@ if not database_url:
         default_sqlite_path = "/data/rusaimport.db"
 
     sqlite_path = os.environ.get("SQLITE_DB_PATH", default_sqlite_path).strip()
-    sqlite_dir = os.path.dirname(os.path.abspath(sqlite_path))
+    ACTIVE_SQLITE_PATH = os.path.abspath(sqlite_path)
+    sqlite_dir = os.path.dirname(ACTIVE_SQLITE_PATH)
     if sqlite_dir and not os.path.exists(sqlite_dir):
         os.makedirs(sqlite_dir, exist_ok=True)
-    database_url = "sqlite:///" + os.path.abspath(sqlite_path)
+    database_url = "sqlite:///" + ACTIVE_SQLITE_PATH
 
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
@@ -92,9 +95,38 @@ def load_logged_in_user_and_protect_routes():
             return redirect(url_for("login", next=next_url))
 
 
+def get_db_storage_info():
+    uri = app.config["SQLALCHEMY_DATABASE_URI"]
+    if not uri.startswith("sqlite"):
+        return {
+            "engine": "PostgreSQL / External DB",
+            "path": "External Cloud Database (DATABASE_URL)",
+            "is_persistent": True,
+            "size_kb": 0,
+        }
+    db_path = ACTIVE_SQLITE_PATH or os.path.join(BASE_DIR, "rusaimport.db")
+    # On Render, code lives in /opt/render/project/src (BASE_DIR).
+    # If db_path is outside BASE_DIR (e.g. /var/data/rusaimport.db), it is on the mounted Persistent Disk.
+    on_render = os.environ.get("RENDER") == "true" or BASE_DIR.startswith("/opt/render")
+    outside_app_dir = not db_path.startswith(BASE_DIR)
+    is_persistent = outside_app_dir or (not on_render)
+    size_kb = round(os.path.getsize(db_path) / 1024.0, 1) if os.path.exists(db_path) else 0.0
+    return {
+        "engine": "SQLite",
+        "path": db_path,
+        "on_render": on_render,
+        "outside_app_dir": outside_app_dir,
+        "is_persistent": is_persistent,
+        "size_kb": size_kb,
+    }
+
+
 @app.context_processor
 def inject_current_user():
-    return {"current_user": g.get("current_user")}
+    return {
+        "current_user": g.get("current_user"),
+        "db_storage": get_db_storage_info(),
+    }
 
 
 # -------------------------------------------------------------------------
@@ -203,6 +235,20 @@ def delete_user(user_id):
     db.session.commit()
     flash(f"User '{uname}' removed.", "success")
     return redirect(url_for("users_manage"))
+
+
+@app.route("/system/backup-db")
+@login_required
+def backup_db():
+    if not ACTIVE_SQLITE_PATH or not os.path.exists(ACTIVE_SQLITE_PATH):
+        flash("SQLite database file not found for direct download.", "error")
+        return redirect(url_for("users_manage"))
+    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M")
+    return send_file(
+        ACTIVE_SQLITE_PATH,
+        as_attachment=True,
+        download_name=f"rusaimport_backup_{stamp}.db",
+    )
 
 
 def get_or_create_stock(location_id: int, product_id: int) -> LocationStock:
@@ -413,6 +459,7 @@ def inventory():
         total_view_units=total_view_units,
         total_view_valuation=total_view_valuation,
         low_stock_count=low_stock_count,
+        report_generated_at=datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
     )
 
 
@@ -816,43 +863,89 @@ def purchases():
 def movements():
     if request.method == "POST":
         movement_type = request.form.get("movement_type", "").strip()
-        try:
-            product_id = int(request.form.get("product_id", 0))
-            quantity = int(request.form.get("quantity", 0))
-        except ValueError:
-            flash("Please select a valid product and positive integer quantity.", "error")
-            return redirect(url_for("movements"))
-
         notes = request.form.get("notes", "").strip()
-        product = db.session.get(Product, product_id)
 
-        if not product or quantity <= 0:
-            flash("Product and a quantity greater than 0 are required.", "error")
-            return redirect(url_for("movements"))
+        # Support both multi-item arrays (product_id[], quantity[], unit_cost[]) and single fields
+        raw_pids = request.form.getlist("product_id[]")
+        raw_qtys = request.form.getlist("quantity[]")
+        raw_costs = request.form.getlist("unit_cost[]")
+        if not raw_pids and request.form.get("product_id"):
+            raw_pids = [request.form.get("product_id")]
+            raw_qtys = [request.form.get("quantity", "0")]
+            raw_costs = [request.form.get("unit_cost", "")]
+
+        parsed_items = []
+        for idx, (pid_raw, qty_raw) in enumerate(zip(raw_pids, raw_qtys)):
+            if not pid_raw or not qty_raw:
+                continue
+            try:
+                pid = int(pid_raw)
+                qty = int(qty_raw)
+                ucost_raw = raw_costs[idx] if idx < len(raw_costs) else ""
+                ucost = float(ucost_raw) if ucost_raw not in (None, "") else None
+            except ValueError:
+                continue
+            if qty > 0:
+                parsed_items.append((pid, qty, ucost))
+
+        tab_redirect = (
+            "purchase"
+            if movement_type == "PURCHASE"
+            else ("transfer" if movement_type == "TRANSFER" else "loss")
+        )
+
+        if not parsed_items:
+            flash("Please add at least one valid product with a quantity greater than 0.", "error")
+            return redirect(url_for("movements", tab=tab_redirect))
+
+        # Aggregate duplicate product rows so stock/cost checks are accurate
+        aggregated = {}
+        for pid, qty, ucost in parsed_items:
+            if pid not in aggregated:
+                aggregated[pid] = {"qty": 0, "cost": ucost}
+            aggregated[pid]["qty"] += qty
+            if ucost is not None:
+                aggregated[pid]["cost"] = ucost
+
+        resolved_items = []
+        for pid, data in aggregated.items():
+            product = db.session.get(Product, pid)
+            if not product:
+                flash("One of the selected products does not exist.", "error")
+                return redirect(url_for("movements", tab=tab_redirect))
+            resolved_items.append((product, data["qty"], data["cost"]))
 
         if movement_type == "PURCHASE":
             to_location_id = request.form.get("to_location_id")
             supplier_id = request.form.get("supplier_id")
             wallet_id = request.form.get("wallet_id")
             try:
-                unit_cost = float(request.form.get("unit_cost") or product.cost)
                 ship_fee = float(request.form.get("ship_fee") or 0.0)
             except ValueError:
-                unit_cost = product.cost
                 ship_fee = 0.0
+
+            if ship_fee < 0:
+                flash("Ship fee cannot be negative.", "error")
+                return redirect(url_for("movements", tab="purchase"))
 
             if not to_location_id or not supplier_id or not wallet_id:
                 flash("Supplier, Destination Location, and Paying Wallet are required for purchases.", "error")
-                return redirect(url_for("movements"))
+                return redirect(url_for("movements", tab="purchase"))
 
             to_loc_id = int(to_location_id)
             supplier = db.session.get(Contact, int(supplier_id))
             wallet_obj = db.session.get(Wallet, int(wallet_id))
             if not supplier or not wallet_obj:
                 flash("Valid supplier and wallet are required.", "error")
-                return redirect(url_for("movements"))
+                return redirect(url_for("movements", tab="purchase"))
 
-            products_subtotal = quantity * unit_cost
+            products_subtotal = 0.0
+            purchase_rows = []
+            for product, qty, custom_cost in resolved_items:
+                eff_cost = custom_cost if (custom_cost is not None and custom_cost >= 0) else product.cost
+                products_subtotal += qty * eff_cost
+                purchase_rows.append((product, qty, eff_cost))
+
             total_purchase_cost = products_subtotal + ship_fee
 
             if wallet_obj.balance < total_purchase_cost:
@@ -860,11 +953,7 @@ def movements():
                     f"Insufficient funds in '{wallet_obj.name}' (${wallet_obj.balance:,.2f}) for total purchase of ${total_purchase_cost:,.2f} (Products: ${products_subtotal:,.2f} + Ship Fee: ${ship_fee:,.2f}).",
                     "error",
                 )
-                return redirect(url_for("movements"))
-
-            stock = get_or_create_stock(to_loc_id, product.id)
-            stock.quantity += quantity
-            product.cost = unit_cost
+                return redirect(url_for("movements", tab="purchase"))
 
             po_count = PurchaseOrder.query.count() + 1
             po_number = f"PO-{datetime.utcnow().strftime('%Y%m')}-{po_count:04d}"
@@ -885,15 +974,36 @@ def movements():
             db.session.add(po)
             db.session.flush()
 
-            db.session.add(
-                PurchaseItem(
-                    purchase_order_id=po.id,
-                    product_id=product.id,
-                    location_id=to_loc_id,
-                    quantity=quantity,
-                    unit_cost=unit_cost,
+            sku_labels = []
+            total_units = 0
+            for product, qty, eff_cost in purchase_rows:
+                stock = get_or_create_stock(to_loc_id, product.id)
+                stock.quantity += qty
+                product.cost = eff_cost
+                total_units += qty
+                sku_labels.append(f"{qty}x {product.sku}")
+
+                db.session.add(
+                    PurchaseItem(
+                        purchase_order_id=po.id,
+                        product_id=product.id,
+                        location_id=to_loc_id,
+                        quantity=qty,
+                        unit_cost=eff_cost,
+                    )
                 )
-            )
+                db.session.add(
+                    StockMovement(
+                        movement_type="PURCHASE",
+                        product_id=product.id,
+                        to_location_id=to_loc_id,
+                        quantity=qty,
+                        unit_cost=eff_cost,
+                        supplier_id=supplier.id,
+                        wallet_id=wallet_obj.id,
+                        notes=f"{po_number}: " + (notes or "Inventory replenishment purchase"),
+                    )
+                )
 
             wallet_obj.balance -= total_purchase_cost
             db.session.add(
@@ -902,7 +1012,7 @@ def movements():
                     tx_type="OUTFLOW",
                     category="Purchase",
                     amount=products_subtotal,
-                    description=f"Merchandise Purchase {po_number} ({supplier.name}): {quantity}x {product.sku}",
+                    description=f"Merchandise Purchase {po_number} ({supplier.name}): {', '.join(sku_labels[:4])}",
                     reference_id=po_number,
                 )
             )
@@ -918,97 +1028,109 @@ def movements():
                     )
                 )
 
-            db.session.add(
-                StockMovement(
-                    movement_type="PURCHASE",
-                    product_id=product.id,
-                    to_location_id=to_loc_id,
-                    quantity=quantity,
-                    unit_cost=unit_cost,
-                    supplier_id=supplier.id,
-                    wallet_id=wallet_obj.id,
-                    notes=f"{po_number}: " + (notes or "Inventory replenishment purchase"),
-                )
-            )
             db.session.commit()
             flash(
-                f"Registered purchase {po_number} ({quantity}x {product.name}) and deducted ${total_purchase_cost:,.2f} from '{wallet_obj.name}'.",
+                f"Registered purchase {po_number} ({len(purchase_rows)} product(s), {total_units} unit(s)) and deducted ${total_purchase_cost:,.2f} from '{wallet_obj.name}'.",
                 "success",
             )
-            return redirect(url_for("movements"))
+            return redirect(url_for("movements", tab="purchase"))
 
         elif movement_type == "TRANSFER":
             from_location_id = request.form.get("from_location_id")
             to_location_id = request.form.get("to_location_id")
             if not from_location_id or not to_location_id:
                 flash("Both origin and destination locations are required for transfers.", "error")
-                return redirect(url_for("movements"))
+                return redirect(url_for("movements", tab="transfer"))
 
             from_loc_id = int(from_location_id)
             to_loc_id = int(to_location_id)
             if from_loc_id == to_loc_id:
                 flash("Origin and destination locations must be different.", "error")
-                return redirect(url_for("movements"))
+                return redirect(url_for("movements", tab="transfer"))
 
-            source_stock = get_or_create_stock(from_loc_id, product.id)
-            if source_stock.quantity < quantity:
-                flash(
-                    f"Insufficient stock at origin ({source_stock.quantity} available, tried to transfer {quantity}).",
-                    "error",
+            # Validate stock for all items before applying any changes
+            validated_transfers = []
+            for product, qty, _ in resolved_items:
+                source_stock = get_or_create_stock(from_loc_id, product.id)
+                if source_stock.quantity < qty:
+                    flash(
+                        f"Insufficient stock for '{product.sku} - {product.name}' at origin ({source_stock.quantity} available, requested {qty}).",
+                        "error",
+                    )
+                    db.session.rollback()
+                    return redirect(url_for("movements", tab="transfer"))
+                validated_transfers.append((product, source_stock, qty))
+
+            transfer_ref = f"TRF-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+            clean_note = notes or "Inter-location stock transfer"
+            tagged_note = f"[{transfer_ref}] {clean_note}"
+
+            total_units = 0
+            for product, source_stock, qty in validated_transfers:
+                dest_stock = get_or_create_stock(to_loc_id, product.id)
+                source_stock.quantity -= qty
+                dest_stock.quantity += qty
+                total_units += qty
+                db.session.add(
+                    StockMovement(
+                        movement_type="TRANSFER",
+                        product_id=product.id,
+                        from_location_id=from_loc_id,
+                        to_location_id=to_loc_id,
+                        quantity=qty,
+                        unit_cost=product.cost,
+                        notes=tagged_note,
+                    )
                 )
-                return redirect(url_for("movements"))
 
-            dest_stock = get_or_create_stock(to_loc_id, product.id)
-            source_stock.quantity -= quantity
-            dest_stock.quantity += quantity
-
-            db.session.add(
-                StockMovement(
-                    movement_type="TRANSFER",
-                    product_id=product.id,
-                    from_location_id=from_loc_id,
-                    to_location_id=to_loc_id,
-                    quantity=quantity,
-                    unit_cost=product.cost,
-                    notes=notes or "Inter-location stock transfer",
-                )
-            )
             db.session.commit()
-            flash(f"Transferred {quantity}x {product.name} between locations.", "success")
-            return redirect(url_for("movements"))
+            flash(
+                f"Transfer {transfer_ref} completed! Moved {len(validated_transfers)} product(s) ({total_units} total unit(s)).",
+                "success",
+            )
+            return redirect(url_for("movements", tab="transfer", last_transfer=transfer_ref))
 
         elif movement_type in ("LOSS_EXPIRATION", "LOSS_DAMAGE", "LOSS_DONATION"):
             from_location_id = request.form.get("from_location_id")
             if not from_location_id:
                 flash("Source location is required to deduct an inventory loss/adjustment.", "error")
-                return redirect(url_for("movements"))
+                return redirect(url_for("movements", tab="loss"))
 
             from_loc_id = int(from_location_id)
-            source_stock = get_or_create_stock(from_loc_id, product.id)
-            if source_stock.quantity < quantity:
-                flash(
-                    f"Cannot deduct {quantity} units; location only holds {source_stock.quantity} units.",
-                    "error",
-                )
-                return redirect(url_for("movements"))
+            validated_losses = []
+            for product, qty, _ in resolved_items:
+                source_stock = get_or_create_stock(from_loc_id, product.id)
+                if source_stock.quantity < qty:
+                    flash(
+                        f"Cannot deduct {qty} unit(s) of '{product.sku} - {product.name}'; location only holds {source_stock.quantity} unit(s).",
+                        "error",
+                    )
+                    db.session.rollback()
+                    return redirect(url_for("movements", tab="loss"))
+                validated_losses.append((product, source_stock, qty))
 
-            source_stock.quantity -= quantity
-            db.session.add(
-                StockMovement(
-                    movement_type=movement_type,
-                    product_id=product.id,
-                    from_location_id=from_loc_id,
-                    quantity=quantity,
-                    unit_cost=product.cost,
-                    notes=notes or f"Inventory adjustment ({movement_type.replace('LOSS_', '').title()})",
+            total_units = 0
+            reason_label = movement_type.replace("LOSS_", "").title()
+            for product, source_stock, qty in validated_losses:
+                source_stock.quantity -= qty
+                total_units += qty
+                db.session.add(
+                    StockMovement(
+                        movement_type=movement_type,
+                        product_id=product.id,
+                        from_location_id=from_loc_id,
+                        quantity=qty,
+                        unit_cost=product.cost,
+                        notes=notes or f"Inventory adjustment ({reason_label})",
+                    )
                 )
-            )
+
             db.session.commit()
             flash(
-                f"Recorded stock deduction ({movement_type.replace('LOSS_', '').title()}): -{quantity}x {product.name}.",
+                f"Recorded stock write-off ({reason_label}): -{total_units} unit(s) across {len(validated_losses)} product(s).",
                 "success",
             )
-            return redirect(url_for("movements"))
+            return redirect(url_for("movements", tab="loss"))
         else:
             flash("Invalid movement type selected.", "error")
             return redirect(url_for("movements"))
@@ -1019,13 +1141,86 @@ def movements():
     wallets = Wallet.query.order_by(Wallet.name).all()
     history = StockMovement.query.order_by(StockMovement.created_at.desc()).limit(50).all()
 
+    active_tab = request.args.get("tab", "transfer")
+    if active_tab not in ("transfer", "loss", "purchase"):
+        active_tab = "transfer"
+
+    last_transfer_ref = request.args.get("last_transfer", "").strip()
+
+    # Group transfer movements into printable batches (by [TRF-...] tag or individual row ID)
+    transfer_batches = {}
+    row_transfer_keys = {}
+    for m in history:
+        if m.movement_type != "TRANSFER":
+            continue
+        raw_note = m.notes or ""
+        if raw_note.startswith("[TRF-") and "]" in raw_note:
+            end_idx = raw_note.index("]")
+            t_key = raw_note[1:end_idx]
+            display_note = raw_note[end_idx + 1 :].strip()
+        else:
+            t_key = f"TRF-{m.id:04d}"
+            display_note = raw_note
+
+        row_transfer_keys[m.id] = t_key
+        if t_key not in transfer_batches:
+            transfer_batches[t_key] = {
+                "ref": t_key,
+                "date": m.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+                "from_location": m.from_location.name if m.from_location else "—",
+                "from_address": (m.from_location.address or "") if m.from_location else "",
+                "to_location": m.to_location.name if m.to_location else "—",
+                "to_address": (m.to_location.address or "") if m.to_location else "",
+                "notes": display_note or "Inter-location stock transfer",
+                "total_units": 0,
+                "total_value": 0.0,
+                "items": [],
+            }
+        line_val = m.quantity * m.unit_cost
+        transfer_batches[t_key]["total_units"] += m.quantity
+        transfer_batches[t_key]["total_value"] += line_val
+        transfer_batches[t_key]["items"].append(
+            {
+                "sku": m.product.sku if m.product else "—",
+                "name": m.product.name if m.product else "Product",
+                "category": (m.product.category or "General") if m.product else "",
+                "quantity": m.quantity,
+                "unit_cost": m.unit_cost,
+                "line_value": line_val,
+            }
+        )
+
+    last_transfer_batch = transfer_batches.get(last_transfer_ref) if last_transfer_ref else None
+
+    stock_by_loc = {}
+    for s in LocationStock.query.all():
+        stock_by_loc.setdefault(str(s.location_id), {})[str(s.product_id)] = s.quantity
+
+    products_data = [
+        {
+            "id": p.id,
+            "sku": p.sku,
+            "name": p.name,
+            "category": p.category,
+            "cost": p.cost,
+            "price": p.price,
+        }
+        for p in products
+    ]
+
     return render_template(
         "movements.html",
         products=products,
+        products_data=products_data,
+        stock_by_loc=stock_by_loc,
         locations=locations,
         suppliers=suppliers,
         wallets=wallets,
         history=history,
+        active_tab=active_tab,
+        transfer_batches=transfer_batches,
+        row_transfer_keys=row_transfer_keys,
+        last_transfer_batch=last_transfer_batch,
     )
 
 
@@ -1163,13 +1358,18 @@ def pos():
             f"Sale {invoice_number} completed! Deducted from '{loc.name}' and credited ${total_amount:,.2f} to '{wallet.name}'.",
             "success",
         )
-        return redirect(url_for("pos"))
+        return redirect(url_for("pos", last_sale_id=sale.id))
 
     locations = Location.query.filter_by(is_active=True).order_by(Location.name).all()
     wallets = Wallet.query.order_by(Wallet.name).all()
     customers = Contact.query.filter_by(contact_type="Customer").order_by(Contact.name).all()
     products = Product.query.order_by(Product.name).all()
-    recent_sales = Sale.query.order_by(Sale.created_at.desc()).limit(15).all()
+    recent_sales = Sale.query.order_by(Sale.created_at.desc()).limit(20).all()
+
+    last_sale = None
+    last_sale_id = request.args.get("last_sale_id", type=int)
+    if last_sale_id:
+        last_sale = db.session.get(Sale, last_sale_id)
 
     stock_by_loc = {}
     for s in LocationStock.query.all():
@@ -1180,11 +1380,43 @@ def pos():
             "id": p.id,
             "sku": p.sku,
             "name": p.name,
+            "category": p.category,
             "price": p.price,
             "cost": p.cost,
         }
         for p in products
     ]
+
+    def serialize_sale(sale_obj):
+        return {
+            "id": sale_obj.id,
+            "invoice_number": sale_obj.invoice_number,
+            "date": sale_obj.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+            "customer_name": sale_obj.customer.name if sale_obj.customer else "Walk-in / Retail Customer",
+            "customer_tax_id": sale_obj.customer.tax_id if sale_obj.customer else "",
+            "customer_phone": sale_obj.customer.phone if sale_obj.customer else "",
+            "customer_email": sale_obj.customer.email if sale_obj.customer else "",
+            "customer_address": sale_obj.customer.address if sale_obj.customer else "",
+            "location_name": sale_obj.location.name if sale_obj.location else "",
+            "wallet_name": sale_obj.wallet.name if sale_obj.wallet else "",
+            "wallet_type": sale_obj.wallet.wallet_type if sale_obj.wallet else "",
+            "total_amount": sale_obj.total_amount,
+            "notes": sale_obj.notes or "",
+            "items": [
+                {
+                    "sku": it.product.sku if it.product else "",
+                    "name": it.product.name if it.product else "Product",
+                    "quantity": it.quantity,
+                    "unit_price": it.unit_price,
+                    "subtotal": it.subtotal,
+                }
+                for it in sale_obj.items
+            ],
+        }
+
+    sales_by_id = {str(s.id): serialize_sale(s) for s in recent_sales}
+    if last_sale and str(last_sale.id) not in sales_by_id:
+        sales_by_id[str(last_sale.id)] = serialize_sale(last_sale)
 
     return render_template(
         "pos.html",
@@ -1195,7 +1427,20 @@ def pos():
         products_data=products_data,
         stock_by_loc=stock_by_loc,
         recent_sales=recent_sales,
+        last_sale=last_sale,
+        sales_by_id=sales_by_id,
     )
+
+
+@app.route("/sales/<int:sale_id>/invoice")
+@login_required
+def sale_invoice(sale_id):
+    sale = db.session.get(Sale, sale_id)
+    if not sale:
+        flash("Invoice not found.", "error")
+        return redirect(url_for("pos"))
+    autoprint = request.args.get("autoprint") == "1"
+    return render_template("invoice.html", sale=sale, autoprint=autoprint)
 
 
 # -------------------------------------------------------------------------

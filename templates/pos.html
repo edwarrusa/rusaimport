@@ -1,133 +1,327 @@
 {% extends "base.html" %}
 {% block title %}Sales Module (POS) — RusaImport{% endblock %}
 {% block page_title %}Sales Module (Point of Sale){% endblock %}
-{% block page_subtitle %}Create sales orders, select the dispatch inventory location, and route payment directly into a financial wallet{% endblock %}
+{% block page_subtitle %}Create sales orders, search products by SKU/name with live stock, and issue printable invoices{% endblock %}
 
 {% block content %}
-<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-    <!-- Left 2 Columns: POS Order Builder -->
-    <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
-        <form action="{{ url_for('pos') }}" method="POST" id="posForm" class="space-y-5">
-            <!-- CRITICAL SELECTION: Location & Wallet -->
-            <div class="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                    <label class="block text-xs font-bold uppercase tracking-wider text-indigo-950 mb-1">
-                        1. Deduct Inventory From Location *
-                    </label>
-                    <select name="location_id" id="posLocationSelect" required
-                            class="w-full rounded-lg border border-indigo-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-indigo-600 focus:outline-none">
-                        {% for loc in locations %}
-                            <option value="{{ loc.id }}">{{ loc.name }} ({{ loc.location_type }})</option>
-                        {% endfor %}
-                    </select>
-                    <p class="text-[11px] text-indigo-700 mt-1">Stock availability updates automatically for this warehouse/store.</p>
-                </div>
+<style>
+    @media print {
+        body.printing-invoice .pos-workspace,
+        body.printing-invoice aside,
+        body.printing-invoice header,
+        body.printing-invoice .no-print {
+            display: none !important;
+        }
+        body.printing-invoice #invoicePrintModal {
+            position: static !important;
+            inset: auto !important;
+            background: #ffffff !important;
+            padding: 0 !important;
+            display: block !important;
+            overflow: visible !important;
+        }
+        body.printing-invoice #invoiceModalSheet {
+            box-shadow: none !important;
+            border: none !important;
+            max-width: 100% !important;
+            width: 100% !important;
+            margin: 0 !important;
+            padding: 0.25in !important;
+        }
+    }
+</style>
 
-                <div>
-                    <label class="block text-xs font-bold uppercase tracking-wider text-emerald-950 mb-1">
-                        2. Receive Payment Into Wallet *
-                    </label>
-                    <select name="wallet_id" required
-                            class="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none">
-                        {% for w in wallets %}
-                            <option value="{{ w.id }}">{{ w.name }} [{{ w.wallet_type }}] — Bal: ${{ "{:,.2f}".format(w.balance) }}</option>
-                        {% endfor %}
-                    </select>
-                    <p class="text-[11px] text-emerald-700 mt-1">Sale total will be credited immediately as an INFLOW.</p>
-                </div>
+<div class="pos-workspace space-y-6">
+    {% if last_sale %}
+    <!-- Checkout Confirmation Banner with Instant Print Invoice Action -->
+    <div class="bg-emerald-50 border border-emerald-300 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 no-print">
+        <div class="flex items-start gap-3">
+            <div class="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center flex-shrink-0 mt-0.5">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
             </div>
-
-            <!-- Customer & Order Notes -->
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-                <div>
-                    <label class="block text-xs font-medium text-slate-600 mb-1">Customer (Optional)</label>
-                    <select name="customer_id" class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                        <option value="">-- Walk-in / Retail Customer --</option>
-                        {% for c in customers %}
-                            <option value="{{ c.id }}">{{ c.name }} ({{ c.tax_id or 'No Tax ID' }})</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-600 mb-1">Order Notes / Payment Reference</label>
-                    <input type="text" name="notes" placeholder="e.g. Zelle confirmation #49102"
-                           class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-                </div>
-            </div>
-
-            <!-- Order Line Items -->
             <div>
-                <div class="flex items-center justify-between mb-2">
-                    <label class="text-xs font-bold uppercase tracking-wider text-slate-500">Order Items</label>
-                    <button type="button" onclick="addLineItem()"
-                            class="text-xs font-semibold text-indigo-600 hover:text-indigo-800 bg-indigo-50 px-3 py-1 rounded-lg">
-                        + Add Another Item
+                <h2 class="text-sm font-bold text-emerald-950">
+                    Sale Completed — Invoice {{ last_sale.invoice_number }} (${{ "{:,.2f}".format(last_sale.total_amount) }})
+                </h2>
+                <p class="text-xs text-emerald-800 mt-0.5">
+                    Deducted from <strong>{{ last_sale.location.name }}</strong> &bull; Credited to <strong>{{ last_sale.wallet.name }}</strong>
+                    {% if last_sale.customer %} &bull; Customer: <strong>{{ last_sale.customer.name }}</strong>{% endif %}
+                </p>
+            </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="openInvoiceModal('{{ last_sale.id }}', true)"
+                    class="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2.5 rounded-lg shadow-sm transition">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                <span>Print Invoice</span>
+            </button>
+            <a href="{{ url_for('sale_invoice', sale_id=last_sale.id) }}" target="_blank"
+               class="inline-flex items-center gap-1.5 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-semibold px-3.5 py-2.5 rounded-lg transition">
+                Open Full Invoice &rarr;
+            </a>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <!-- Left 2 Columns: POS Order Builder -->
+        <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-4 sm:p-6 shadow-sm">
+            <form action="{{ url_for('pos') }}" method="POST" id="posForm" class="space-y-5">
+                <!-- CRITICAL SELECTION: Location & Wallet -->
+                <div class="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-indigo-950 mb-1">
+                            1. Deduct Inventory From Location *
+                        </label>
+                        <select name="location_id" id="posLocationSelect" required
+                                class="w-full rounded-lg border border-indigo-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-indigo-600 focus:outline-none">
+                            {% for loc in locations %}
+                                <option value="{{ loc.id }}">{{ loc.name }} ({{ loc.location_type }})</option>
+                            {% endfor %}
+                        </select>
+                        <p class="text-[11px] text-indigo-700 mt-1">Searchable stock availability updates live for this warehouse/store.</p>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-emerald-950 mb-1">
+                            2. Receive Payment Into Wallet *
+                        </label>
+                        <select name="wallet_id" required
+                                class="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none">
+                            {% for w in wallets %}
+                                <option value="{{ w.id }}">{{ w.name }} [{{ w.wallet_type }}] — Bal: ${{ "{:,.2f}".format(w.balance) }}</option>
+                            {% endfor %}
+                        </select>
+                        <p class="text-[11px] text-emerald-700 mt-1">Sale total will be credited immediately as an INFLOW.</p>
+                    </div>
+                </div>
+
+                <!-- Customer & Order Notes -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                    <div>
+                        <label class="block text-xs font-medium text-slate-600 mb-1">Customer (Optional)</label>
+                        <select name="customer_id" class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
+                            <option value="">-- Walk-in / Retail Customer --</option>
+                            {% for c in customers %}
+                                <option value="{{ c.id }}">{{ c.name }} ({{ c.tax_id or 'No Tax ID' }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-slate-600 mb-1">Order Notes / Payment Reference</label>
+                        <input type="text" name="notes" placeholder="e.g. Zelle confirmation #49102"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+                    </div>
+                </div>
+
+                <!-- Order Line Items with Searchable Product Selector -->
+                <div>
+                    <div class="flex items-center justify-between mb-2">
+                        <div>
+                            <label class="text-xs font-bold uppercase tracking-wider text-slate-500">Order Items</label>
+                            <span class="ml-2 text-[11px] text-slate-400">Type SKU or product name to search</span>
+                        </div>
+                        <button type="button" onclick="addLineItem()"
+                                class="text-xs font-semibold text-indigo-600 hover:text-indigo-800 bg-indigo-50 border border-indigo-200 px-3 py-1 rounded-lg transition">
+                            + Add Another Item
+                        </button>
+                    </div>
+
+                    <div class="hidden sm:grid sm:grid-cols-12 gap-2 px-2.5 pb-1 text-[11px] font-semibold uppercase text-slate-400">
+                        <div class="col-span-6">Product (Search by SKU or Name)</div>
+                        <div class="col-span-2 text-center">Qty</div>
+                        <div class="col-span-3 text-right">Unit Price ($)</div>
+                        <div class="col-span-1 text-right">Del</div>
+                    </div>
+
+                    <div id="lineItemsContainer" class="space-y-2.5">
+                        <!-- Dynamic rows injected by JS -->
+                    </div>
+                </div>
+
+                <!-- Order Total Footer -->
+                <div class="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div>
+                        <span class="text-xs uppercase font-bold text-slate-400 block">Order Grand Total</span>
+                        <span id="grandTotalDisplay" class="text-2xl font-extrabold text-slate-900">$0.00</span>
+                    </div>
+                    <button type="submit"
+                            class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-3 rounded-xl shadow transition text-sm">
+                        Complete Sale &amp; Issue Invoice
                     </button>
                 </div>
-
-                <div id="lineItemsContainer" class="space-y-2.5">
-                    <!-- Dynamic rows injected by JS -->
-                </div>
-            </div>
-
-            <!-- Order Total Footer -->
-            <div class="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div>
-                    <span class="text-xs uppercase font-bold text-slate-400 block">Order Grand Total</span>
-                    <span id="grandTotalDisplay" class="text-2xl font-extrabold text-slate-900">$0.00</span>
-                </div>
-                <button type="submit"
-                        class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-3 rounded-xl shadow transition text-sm">
-                    Complete Sale &amp; Issue Invoice
-                </button>
-            </div>
-        </form>
-    </div>
-
-    <!-- Right Column: Recent POS Invoices -->
-    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-        <div class="px-5 py-4 border-b border-slate-100">
-            <h2 class="font-bold text-slate-900 text-sm">Recent Sales Invoices</h2>
-            <p class="text-xs text-slate-500">Audit of location deductions and wallet inflows</p>
+            </form>
         </div>
-        <div class="divide-y divide-slate-100 overflow-y-auto max-h-[540px]">
-            {% for s in recent_sales %}
-            <div class="p-4 text-xs space-y-1.5 hover:bg-slate-50">
-                <div class="flex items-center justify-between">
-                    <span class="font-bold text-slate-900 text-sm">{{ s.invoice_number }}</span>
-                    <span class="font-bold text-emerald-600 text-sm">${{ "{:,.2f}".format(s.total_amount) }}</span>
-                </div>
-                <div class="text-slate-600">
-                    <span class="font-medium">Customer:</span> {{ s.customer.name if s.customer else 'Walk-in Customer' }}
-                </div>
-                <div class="flex flex-wrap gap-1.5 pt-1">
-                    <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
-                        From: {{ s.location.name }}
-                    </span>
-                    <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
-                        To: {{ s.wallet.name }}
-                    </span>
-                </div>
-                <div class="text-slate-400 pt-1">
-                    {% for item in s.items %}
-                        <div>&bull; {{ item.quantity }}x {{ item.product.name }} @ ${{ "{:,.2f}".format(item.unit_price) }}</div>
-                    {% endfor %}
-                </div>
+
+        <!-- Right Column: Recent POS Invoices -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+            <div class="px-5 py-4 border-b border-slate-100">
+                <h2 class="font-bold text-slate-900 text-sm">Recent Sales Invoices</h2>
+                <p class="text-xs text-slate-500">Audit of location deductions, wallet inflows &amp; printable invoices</p>
             </div>
-            {% else %}
-            <div class="p-6 text-center text-slate-400 text-xs">No sales orders yet.</div>
-            {% endfor %}
+            <div class="divide-y divide-slate-100 overflow-y-auto max-h-[580px]">
+                {% for s in recent_sales %}
+                <div class="p-4 text-xs space-y-1.5 hover:bg-slate-50 transition">
+                    <div class="flex items-center justify-between gap-2">
+                        <div>
+                            <span class="font-bold text-slate-900 text-sm font-mono">{{ s.invoice_number }}</span>
+                            <span class="block text-[11px] text-slate-400">{{ s.created_at.strftime('%Y-%m-%d %H:%M') }}</span>
+                        </div>
+                        <span class="font-bold text-emerald-600 text-sm">${{ "{:,.2f}".format(s.total_amount) }}</span>
+                    </div>
+                    <div class="text-slate-600">
+                        <span class="font-medium">Customer:</span> {{ s.customer.name if s.customer else 'Walk-in Customer' }}
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 pt-0.5">
+                        <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
+                            From: {{ s.location.name }}
+                        </span>
+                        <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                            To: {{ s.wallet.name }}
+                        </span>
+                    </div>
+                    <div class="text-slate-400 pt-1">
+                        {% for item in s.items %}
+                            <div>&bull; {{ item.quantity }}x {{ item.product.name }} @ ${{ "{:,.2f}".format(item.unit_price) }}</div>
+                        {% endfor %}
+                    </div>
+                    <div class="pt-2 flex items-center gap-2 border-t border-slate-100 mt-2">
+                        <button type="button" onclick="openInvoiceModal('{{ s.id }}', false)"
+                                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold transition text-[11px]">
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                            <span>Print Invoice</span>
+                        </button>
+                        <a href="{{ url_for('sale_invoice', sale_id=s.id) }}" target="_blank"
+                           class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition text-[11px]">
+                            Standalone View &nearr;
+                        </a>
+                    </div>
+                </div>
+                {% else %}
+                <div class="p-6 text-center text-slate-400 text-xs">No sales orders yet.</div>
+                {% endfor %}
+            </div>
         </div>
     </div>
 </div>
 
+<!-- Print-Ready Sales Invoice Modal -->
+<div id="invoicePrintModal" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs overflow-y-auto p-4 sm:p-6">
+    <div id="invoiceModalSheet" class="max-w-3xl mx-auto bg-white rounded-2xl shadow-2xl border border-slate-200 p-6 sm:p-10 relative">
+        <!-- Modal Controls (Hidden when printing) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-4 mb-6 border-b border-slate-200 no-print">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Invoice Print Preview</span>
+            <div class="flex items-center gap-2">
+                <a id="modalStandaloneLink" href="#" target="_blank"
+                   class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition">
+                    Open in New Tab
+                </a>
+                <button type="button" onclick="printModalInvoice()"
+                        class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                    <span>Print / Save PDF</span>
+                </button>
+                <button type="button" onclick="closeInvoiceModal()"
+                        class="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition">
+                    Close
+                </button>
+            </div>
+        </div>
+
+        <!-- Invoice Header -->
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-6 pb-6 border-b-2 border-slate-900">
+            <div>
+                <div class="flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center font-extrabold text-lg">
+                        RI
+                    </div>
+                    <div>
+                        <h2 class="text-2xl font-extrabold tracking-tight text-slate-900 leading-none">RusaImport</h2>
+                        <p class="text-xs text-slate-500 mt-0.5">Importation, Distribution &amp; Multi-Location Retail</p>
+                    </div>
+                </div>
+                <p class="mt-3 text-xs text-slate-600">
+                    Dispatch Location: <strong id="invLocation" class="text-slate-900"></strong>
+                </p>
+            </div>
+
+            <div class="sm:text-right">
+                <span class="inline-block px-2.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                    Sales Invoice / Nota de Venta
+                </span>
+                <p id="invNumber" class="text-xl font-extrabold font-mono text-slate-900 mt-1.5"></p>
+                <p class="text-xs text-slate-500 mt-1">Date: <strong id="invDate" class="text-slate-800"></strong></p>
+                <p class="text-xs text-slate-500">Payment: <strong id="invWallet" class="text-slate-800"></strong></p>
+            </div>
+        </div>
+
+        <!-- Customer & Notes -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-6 py-5 border-b border-slate-200 text-xs">
+            <div>
+                <h3 class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">Billed To (Cliente)</h3>
+                <p id="invCustomerName" class="text-sm font-bold text-slate-900"></p>
+                <p id="invCustomerDetails" class="text-slate-600 mt-0.5 whitespace-pre-line"></p>
+            </div>
+            <div class="sm:text-right">
+                <h3 class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">Order Reference / Notes</h3>
+                <p id="invNotes" class="text-slate-700"></p>
+                <p class="text-slate-500 mt-2">Status: <strong class="text-emerald-700 uppercase">Paid / Completed</strong></p>
+            </div>
+        </div>
+
+        <!-- Itemized Table -->
+        <div class="py-5">
+            <table class="w-full text-left border-collapse text-xs">
+                <thead>
+                    <tr class="border-b-2 border-slate-900 text-slate-600 uppercase tracking-wider">
+                        <th class="py-2.5 pr-3">SKU</th>
+                        <th class="py-2.5 pr-3">Product</th>
+                        <th class="py-2.5 px-3 text-center">Qty</th>
+                        <th class="py-2.5 px-3 text-right">Unit Price</th>
+                        <th class="py-2.5 pl-3 text-right">Subtotal</th>
+                    </tr>
+                </thead>
+                <tbody id="invItemsBody" class="divide-y divide-slate-200 text-sm">
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Totals -->
+        <div class="flex justify-end pt-4 border-t-2 border-slate-900">
+            <div class="w-full sm:w-72 space-y-1.5 text-sm">
+                <div class="flex justify-between text-slate-600">
+                    <span>Total Units</span>
+                    <span id="invUnitsCount" class="font-semibold text-slate-900"></span>
+                </div>
+                <div class="flex justify-between items-center pt-2 border-t border-slate-300 text-lg font-extrabold text-slate-900">
+                    <span>TOTAL (USD)</span>
+                    <span id="invTotalAmount"></span>
+                </div>
+            </div>
+        </div>
+
+        <div class="mt-8 pt-4 border-t border-slate-200 text-center text-[11px] text-slate-500">
+            <p class="font-semibold text-slate-700">Thank you for your business with RusaImport!</p>
+        </div>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='js/searchable_product.js') }}"></script>
 <script>
     const PRODUCTS = {{ products_data | tojson }};
     const STOCK_BY_LOC = {{ stock_by_loc | tojson }};
+    const SALES_BY_ID = {{ sales_by_id | tojson }};
 
     function getStockForLocation(locId, prodId) {
         const locMap = STOCK_BY_LOC[String(locId)] || {};
         return locMap[String(prodId)] || 0;
+    }
+
+    function fmtMoney(val) {
+        return '$' + Number(val || 0).toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        });
     }
 
     function addLineItem() {
@@ -135,46 +329,51 @@
         const row = document.createElement('div');
         row.className = 'line-item grid grid-cols-12 gap-2 items-center bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-sm';
 
-        let optionsHtml = '';
-        const locId = document.getElementById('posLocationSelect').value;
-        PRODUCTS.forEach((p) => {
-            const avail = getStockForLocation(locId, p.id);
-            optionsHtml += `<option value="${p.id}" data-price="${p.price}">${p.sku} — ${p.name} (Stock: ${avail})</option>`;
-        });
-
-        const defaultPrice = PRODUCTS.length > 0 ? PRODUCTS[0].price.toFixed(2) : '0.00';
-
         row.innerHTML = `
-            <div class="col-span-12 sm:col-span-6">
-                <select name="product_id[]" onchange="onProductChange(this)" class="prod-select w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium">
-                    ${optionsHtml}
-                </select>
-            </div>
+            <div class="col-span-12 sm:col-span-6 pos-picker-host"></div>
             <div class="col-span-4 sm:col-span-2">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Qty</label>
                 <input type="number" name="quantity[]" value="1" min="1" oninput="recalcTotals()"
-                       class="qty-input w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-center font-semibold" placeholder="Qty">
+                       class="qty-input w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm sm:text-xs text-center font-semibold bg-white" placeholder="Qty">
             </div>
-            <div class="col-span-5 sm:col-span-3">
-                <input type="number" step="0.01" min="0" name="unit_price[]" value="${defaultPrice}" oninput="recalcTotals()"
-                       class="price-input w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-right" placeholder="Unit Price">
+            <div class="col-span-6 sm:col-span-3">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Unit Price ($)</label>
+                <input type="number" step="0.01" min="0" name="unit_price[]" value="0.00" oninput="recalcTotals()"
+                       class="price-input w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm sm:text-xs text-right bg-white" placeholder="Unit Price">
             </div>
-            <div class="col-span-3 sm:col-span-1 text-right">
-                <button type="button" onclick="removeLineItem(this)" class="text-rose-500 hover:text-rose-700 font-bold px-2 py-1 text-xs">
+            <div class="col-span-2 sm:col-span-1 text-right self-end sm:self-center">
+                <button type="button" onclick="removeLineItem(this)" title="Remove row"
+                        class="text-rose-500 hover:text-rose-700 font-bold px-2 py-2 text-base">
                     &times;
                 </button>
             </div>
         `;
         container.appendChild(row);
-        recalcTotals();
-    }
 
-    function onProductChange(selectEl) {
-        const row = selectEl.closest('.line-item');
-        const selectedId = parseInt(selectEl.value, 10);
-        const prod = PRODUCTS.find(p => p.id === selectedId);
-        if (prod) {
-            row.querySelector('.price-input').value = prod.price.toFixed(2);
-        }
+        const pickerHost = row.querySelector('.pos-picker-host');
+        RusaProductPicker.create({
+            container: pickerHost,
+            products: PRODUCTS,
+            inputName: 'product_id[]',
+            placeholder: 'Search SKU or product name...',
+            showPrice: true,
+            showStock: true,
+            required: true,
+            getStock: function (prodId) {
+                const locId = document.getElementById('posLocationSelect').value;
+                return getStockForLocation(locId, prodId);
+            },
+            onSelect: function (prod) {
+                const priceInput = row.querySelector('.price-input');
+                if (prod) {
+                    priceInput.value = Number(prod.price).toFixed(2);
+                } else {
+                    priceInput.value = '0.00';
+                }
+                recalcTotals();
+            }
+        });
+
         recalcTotals();
     }
 
@@ -186,18 +385,11 @@
         }
     }
 
-    function refreshStockLabels() {
-        const locId = document.getElementById('posLocationSelect').value;
-        document.querySelectorAll('.prod-select').forEach(selectEl => {
-            const currentVal = selectEl.value;
-            Array.from(selectEl.options).forEach(opt => {
-                const prod = PRODUCTS.find(p => String(p.id) === String(opt.value));
-                if (prod) {
-                    const avail = getStockForLocation(locId, prod.id);
-                    opt.textContent = `${prod.sku} — ${prod.name} (Stock: ${avail})`;
-                }
-            });
-            selectEl.value = currentVal;
+    function refreshAllPosPickers() {
+        document.querySelectorAll('.pos-picker-host').forEach(host => {
+            if (host._productPicker) {
+                host._productPicker.refresh();
+            }
         });
     }
 
@@ -208,13 +400,90 @@
             const price = parseFloat(row.querySelector('.price-input').value) || 0;
             total += qty * price;
         });
-        document.getElementById('grandTotalDisplay').textContent = '$' + total.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2
-        });
+        document.getElementById('grandTotalDisplay').textContent = fmtMoney(total);
     }
 
-    document.getElementById('posLocationSelect').addEventListener('change', refreshStockLabels);
+    // Printable Invoice Modal Functions
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function openInvoiceModal(saleId, triggerPrintImmediately) {
+        const sale = SALES_BY_ID[String(saleId)];
+        if (!sale) {
+            window.open(`/sales/${saleId}/invoice`, '_blank');
+            return;
+        }
+
+        document.getElementById('invNumber').textContent = sale.invoice_number;
+        document.getElementById('invDate').textContent = sale.date;
+        document.getElementById('invLocation').textContent = sale.location_name;
+        document.getElementById('invWallet').textContent = sale.wallet_name + (sale.wallet_type ? ` (${sale.wallet_type})` : '');
+        document.getElementById('invCustomerName').textContent = sale.customer_name;
+
+        const details = [];
+        if (sale.customer_tax_id) details.push(`Tax ID / RIF: ${sale.customer_tax_id}`);
+        if (sale.customer_phone) details.push(`Phone: ${sale.customer_phone}`);
+        if (sale.customer_email) details.push(`Email: ${sale.customer_email}`);
+        if (sale.customer_address) details.push(sale.customer_address);
+        document.getElementById('invCustomerDetails').textContent = details.join('\n') || 'General Point-of-Sale Transaction';
+        document.getElementById('invNotes').textContent = sale.notes || 'No additional notes recorded.';
+
+        const tbody = document.getElementById('invItemsBody');
+        let unitsSum = 0;
+        tbody.innerHTML = sale.items.map(it => {
+            unitsSum += Number(it.quantity || 0);
+            return `
+                <tr>
+                    <td class="py-2.5 pr-3 font-mono text-xs font-semibold text-slate-700 whitespace-nowrap">${escapeHtml(it.sku)}</td>
+                    <td class="py-2.5 pr-3 font-medium text-slate-900">${escapeHtml(it.name)}</td>
+                    <td class="py-2.5 px-3 text-center font-semibold text-slate-900">${it.quantity}</td>
+                    <td class="py-2.5 px-3 text-right text-slate-700 whitespace-nowrap">${fmtMoney(it.unit_price)}</td>
+                    <td class="py-2.5 pl-3 text-right font-bold text-slate-900 whitespace-nowrap">${fmtMoney(it.subtotal)}</td>
+                </tr>
+            `;
+        }).join('');
+
+        document.getElementById('invUnitsCount').textContent = `${unitsSum} unit(s)`;
+        document.getElementById('invTotalAmount').textContent = fmtMoney(sale.total_amount);
+        document.getElementById('modalStandaloneLink').href = `/sales/${sale.id}/invoice`;
+
+        const modal = document.getElementById('invoicePrintModal');
+        modal.classList.remove('hidden');
+        document.body.classList.add('printing-invoice');
+
+        if (triggerPrintImmediately) {
+            setTimeout(() => window.print(), 120);
+        }
+    }
+
+    function printModalInvoice() {
+        document.body.classList.add('printing-invoice');
+        window.print();
+    }
+
+    function closeInvoiceModal() {
+        document.getElementById('invoicePrintModal').classList.add('hidden');
+        document.body.classList.remove('printing-invoice');
+    }
+
+    document.getElementById('invoicePrintModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+            closeInvoiceModal();
+        }
+    });
+
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !document.getElementById('invoicePrintModal').classList.contains('hidden')) {
+            closeInvoiceModal();
+        }
+    });
+
+    document.getElementById('posLocationSelect').addEventListener('change', refreshAllPosPickers);
     window.addEventListener('DOMContentLoaded', () => {
         addLineItem();
     });

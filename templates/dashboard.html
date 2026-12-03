@@ -138,12 +138,19 @@
                     {% for s in recent_sales %}
                     <tr>
                         <td class="px-4 py-3 font-semibold text-slate-900">
-                            {{ s.invoice_number }}
+                            <a href="{{ url_for('sale_invoice', sale_id=s.id) }}" target="_blank" class="hover:text-indigo-600 hover:underline font-mono">
+                                {{ s.invoice_number }}
+                            </a>
                             <div class="text-[11px] font-normal text-slate-400">{{ s.customer.name if s.customer else 'Walk-in' }}</div>
                         </td>
                         <td class="px-4 py-3 text-slate-700">{{ s.location.name }}</td>
                         <td class="px-4 py-3 text-slate-700">{{ s.wallet.name }}</td>
-                        <td class="px-4 py-3 text-right font-bold text-emerald-600">${{ "{:,.2f}".format(s.total_amount) }}</td>
+                        <td class="px-4 py-3 text-right">
+                            <span class="font-bold text-emerald-600 block">${{ "{:,.2f}".format(s.total_amount) }}</span>
+                            <a href="{{ url_for('sale_invoice', sale_id=s.id, autoprint=1) }}" target="_blank" class="text-[10px] font-semibold text-indigo-600 hover:underline">
+                                Print Invoice
+                            </a>
+                        </td>
                     </tr>
                     {% else %}
                     <tr><td colspan="4" class="px-4 py-6 text-center text-slate-400">No sales recorded yet.</td></tr>

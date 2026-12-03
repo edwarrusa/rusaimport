@@ -1,224 +1,955 @@
 {% extends "base.html" %}
 {% block title %}Stock Movements & Adjustments — RusaImport{% endblock %}
 {% block page_title %}Stock Movements, Transfers &amp; Losses{% endblock %}
-{% block page_subtitle %}Register inter-warehouse transfers, inventory losses (expiration, damage, donations), or quick purchases{% endblock %}
+{% block page_subtitle %}Register multi-product inter-warehouse transfers, inventory losses (expiration, damage, donations), or quick supplier purchases{% endblock %}
 
 {% block content %}
-<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-    <!-- 1. Quick Single-SKU Purchase (with Ship Fee & Wallet Outflow) -->
-    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex items-center justify-between mb-3">
+<style>
+    @media print {
+        body.printing-transfer .movements-workspace,
+        body.printing-transfer aside,
+        body.printing-transfer header,
+        body.printing-transfer .no-print {
+            display: none !important;
+        }
+        body.printing-transfer #transferPrintModal {
+            position: static !important;
+            inset: auto !important;
+            background: #ffffff !important;
+            padding: 0 !important;
+            display: block !important;
+            overflow: visible !important;
+        }
+        body.printing-transfer #transferModalSheet {
+            box-shadow: none !important;
+            border: none !important;
+            max-width: 100% !important;
+            width: 100% !important;
+            margin: 0 !important;
+            padding: 0.25in !important;
+        }
+        body.printing-transfer tr {
+            break-inside: avoid;
+        }
+    }
+</style>
+
+<div class="movements-workspace space-y-6">
+    {% if last_transfer_batch %}
+    <!-- Post-Transfer Confirmation Banner with Instant Print Popup Button -->
+    <div class="bg-indigo-50 border border-indigo-300 rounded-xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 no-print">
+        <div class="flex items-start gap-3">
+            <div class="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center flex-shrink-0 mt-0.5">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+            </div>
+            <div>
+                <h2 class="text-sm font-bold text-indigo-950">
+                    Transfer Completed — {{ last_transfer_batch.ref }} ({{ last_transfer_batch['items']|length }} product(s), {{ last_transfer_batch.total_units }} unit(s))
+                </h2>
+                <p class="text-xs text-indigo-800 mt-0.5">
+                    From <strong>{{ last_transfer_batch.from_location }}</strong> &rarr; To <strong>{{ last_transfer_batch.to_location }}</strong>
+                </p>
+            </div>
+        </div>
+        <div class="flex items-center gap-2">
+            <button type="button" onclick="openTransferModal('{{ last_transfer_batch.ref }}', false)"
+                    class="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2.5 rounded-lg shadow-sm transition">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                <span>Print Transfer</span>
+            </button>
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Operation Mode Tab Bar -->
+    <div class="bg-white rounded-xl border border-slate-200 p-2 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar" role="tablist">
+            <button type="button" id="tabBtn-transfer" onclick="switchMovementTab('transfer')"
+                    class="mov-tab-btn flex-shrink-0 inline-flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-lg text-xs font-bold transition bg-indigo-600 text-white shadow-sm">
+                <span class="w-2 h-2 rounded-full bg-white"></span>
+                Transfer
+            </button>
+
+            <button type="button" id="tabBtn-loss" onclick="switchMovementTab('loss')"
+                    class="mov-tab-btn flex-shrink-0 inline-flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-lg text-xs font-bold transition bg-slate-100 text-slate-600 hover:bg-slate-200">
+                <span class="w-2 h-2 rounded-full bg-rose-500"></span>
+                Loss / Adjustment
+            </button>
+
+            <button type="button" id="tabBtn-purchase" onclick="switchMovementTab('purchase')"
+                    class="mov-tab-btn flex-shrink-0 inline-flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-lg text-xs font-bold transition bg-slate-100 text-slate-600 hover:bg-slate-200">
+                <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+                Quick Purchase
+            </button>
+        </div>
+
+        <a href="{{ url_for('purchases') }}" class="text-xs font-semibold text-emerald-700 hover:underline px-2 py-1 sm:px-3 sm:py-1.5">
+            Full Multi-Item Purchase Order &rarr;
+        </a>
+    </div>
+
+    <!-- Full-Width Multi-Product Tab Panels -->
+    <div class="space-y-6">
+
+        <!-- TAB 1: Inter-Location Transfer (Multi-Product) -->
+        <div id="panel-transfer" class="mov-panel bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div class="flex items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-100">
+                <div class="flex items-center gap-2.5">
+                    <span class="w-2.5 h-2.5 rounded-full bg-indigo-600"></span>
+                    <div>
+                        <h2 class="text-base font-bold text-slate-900">Inter-Location Transfer (Multi-Product)</h2>
+                        <p class="text-xs text-slate-500">Transfer one or multiple products from an origin warehouse/store to a destination location in a single batch</p>
+                    </div>
+                </div>
+            </div>
+
+            <form action="{{ url_for('movements') }}" method="POST" id="transferForm" class="space-y-5 text-sm">
+                <input type="hidden" name="movement_type" value="TRANSFER">
+
+                <div class="p-4 rounded-xl bg-indigo-50/60 border border-indigo-200 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-indigo-950 mb-1">
+                            1. Origin Location (Deduct From) *
+                        </label>
+                        <select name="from_location_id" id="transferFromLocationSelect" required
+                                class="w-full rounded-lg border border-indigo-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-indigo-600 focus:outline-none">
+                            {% for loc in locations %}
+                                <option value="{{ loc.id }}">{{ loc.name }} ({{ loc.location_type }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
+                            2. Destination Location (Add To) *
+                        </label>
+                        <select name="to_location_id" id="transferToLocationSelect" required
+                                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-indigo-600 focus:outline-none">
+                            {% for loc in locations %}
+                                <option value="{{ loc.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ loc.name }} ({{ loc.location_type }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
+                            3. Dispatch Guide / Notes
+                        </label>
+                        <input type="text" name="notes" id="transferNotesInput" placeholder="e.g. Internal transfer batch #104"
+                               class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-indigo-500 focus:outline-none">
+                    </div>
+                </div>
+
+                <!-- Transfer Multi-Product Rows -->
+                <div>
+                    <div class="flex items-center justify-between mb-2">
+                        <div>
+                            <label class="text-xs font-bold uppercase tracking-wider text-slate-500">Products to Transfer</label>
+                            <span class="ml-2 text-[11px] text-slate-400">Type SKU or product name — shows available stock at Origin</span>
+                        </div>
+                        <button type="button" onclick="addTransferRow()"
+                                class="text-xs font-semibold text-indigo-700 hover:text-indigo-900 bg-indigo-50 border border-indigo-200 px-3 py-1.5 rounded-lg transition">
+                            + Add Another Product
+                        </button>
+                    </div>
+
+                    <div class="hidden sm:grid sm:grid-cols-12 gap-2 px-2.5 pb-1 text-[11px] font-semibold uppercase text-slate-400">
+                        <div class="col-span-9">Product (Search by SKU or Name)</div>
+                        <div class="col-span-2 text-center">Transfer Qty</div>
+                        <div class="col-span-1 text-right">Del</div>
+                    </div>
+
+                    <div id="transferItemsContainer" class="space-y-2.5"></div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div class="flex items-center gap-6">
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-slate-400 block">Products Selected</span>
+                            <span id="transferRowsCount" class="text-lg font-extrabold text-slate-900">1 line</span>
+                        </div>
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-indigo-600 block">Total Units to Transfer</span>
+                            <span id="transferTotalUnits" class="text-2xl font-extrabold text-indigo-700">1</span>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2.5">
+                        <button type="button" onclick="openDraftTransferModal()"
+                                class="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-semibold px-4 py-3 rounded-xl transition text-xs">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                            <span>Print Preview</span>
+                        </button>
+                        <button type="submit" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-3 rounded-xl shadow-sm transition text-sm">
+                            Execute Inter-Location Transfer
+                        </button>
+                    </div>
+                </div>
+            </form>
+        </div>
+
+        <!-- TAB 2: Inventory Loss / Adjustment (Multi-Product) -->
+        <div id="panel-loss" class="mov-panel hidden bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div class="flex items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-100">
+                <div class="flex items-center gap-2.5">
+                    <span class="w-2.5 h-2.5 rounded-full bg-rose-600"></span>
+                    <div>
+                        <h2 class="text-base font-bold text-slate-900">Inventory Loss / Shrinkage Adjustment (Multi-Product)</h2>
+                        <p class="text-xs text-slate-500">Deduct damaged, expired, or donated units across one or multiple products from a location</p>
+                    </div>
+                </div>
+            </div>
+
+            <form action="{{ url_for('movements') }}" method="POST" class="space-y-5 text-sm">
+                <div class="p-4 rounded-xl bg-rose-50/60 border border-rose-200 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-rose-950 mb-1">
+                            1. Deduct From Location *
+                        </label>
+                        <select name="from_location_id" id="lossFromLocationSelect" required
+                                class="w-full rounded-lg border border-rose-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 focus:border-rose-600 focus:outline-none">
+                            {% for loc in locations %}
+                                <option value="{{ loc.id }}">{{ loc.name }} ({{ loc.location_type }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
+                            2. Adjustment Reason *
+                        </label>
+                        <select name="movement_type" required
+                                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900">
+                            <option value="LOSS_DAMAGE">Damage / Defective Unit (Avería)</option>
+                            <option value="LOSS_EXPIRATION">Expiration / Obsolescence (Vencimiento)</option>
+                            <option value="LOSS_DONATION">Donation / Promotional Sample (Donación)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
+                            3. Audit Explanation *
+                        </label>
+                        <input type="text" name="notes" required placeholder="Reason for stock write-off"
+                               class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-rose-500 focus:outline-none">
+                    </div>
+                </div>
+
+                <!-- Loss Multi-Product Rows -->
+                <div>
+                    <div class="flex items-center justify-between mb-2">
+                        <div>
+                            <label class="text-xs font-bold uppercase tracking-wider text-slate-500">Products to Deduct</label>
+                            <span class="ml-2 text-[11px] text-slate-400">Type SKU or product name — shows available stock at selected location</span>
+                        </div>
+                        <button type="button" onclick="addLossRow()"
+                                class="text-xs font-semibold text-rose-700 hover:text-rose-900 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-lg transition">
+                            + Add Another Product
+                        </button>
+                    </div>
+
+                    <div class="hidden sm:grid sm:grid-cols-12 gap-2 px-2.5 pb-1 text-[11px] font-semibold uppercase text-slate-400">
+                        <div class="col-span-9">Product (Search by SKU or Name)</div>
+                        <div class="col-span-2 text-center">Qty Lost</div>
+                        <div class="col-span-1 text-right">Del</div>
+                    </div>
+
+                    <div id="lossItemsContainer" class="space-y-2.5"></div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div class="flex items-center gap-6">
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-slate-400 block">Products Selected</span>
+                            <span id="lossRowsCount" class="text-lg font-extrabold text-slate-900">1 line</span>
+                        </div>
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-rose-600 block">Total Units to Deduct</span>
+                            <span id="lossTotalUnits" class="text-2xl font-extrabold text-rose-700">1</span>
+                        </div>
+                    </div>
+                    <button type="submit" class="bg-rose-600 hover:bg-rose-700 text-white font-bold px-6 py-3 rounded-xl shadow-sm transition text-sm">
+                        Record Stock Write-Off
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <!-- TAB 3: Quick Supplier Purchase (Multi-Product) -->
+        <div id="panel-purchase" class="mov-panel hidden bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
+            <div class="flex items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-100">
+                <div class="flex items-center gap-2.5">
+                    <span class="w-2.5 h-2.5 rounded-full bg-emerald-600"></span>
+                    <div>
+                        <h2 class="text-base font-bold text-slate-900">Quick Supplier Purchase (Multi-Product)</h2>
+                        <p class="text-xs text-slate-500">Receive one or multiple products into a warehouse/store and deduct total cost + ship fee from a wallet</p>
+                    </div>
+                </div>
+            </div>
+
+            <form action="{{ url_for('movements') }}" method="POST" class="space-y-5 text-sm">
+                <input type="hidden" name="movement_type" value="PURCHASE">
+
+                <div class="p-4 rounded-xl bg-emerald-50/60 border border-emerald-200 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
+                            1. Supplier (Proveedor) *
+                        </label>
+                        <select name="supplier_id" required
+                                class="w-full rounded-lg border border-slate-300 px-3 py-2.5 bg-white text-sm font-semibold">
+                            {% for s in suppliers %}
+                                <option value="{{ s.id }}">{{ s.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-emerald-950 mb-1">
+                            2. Target Location (Add To) *
+                        </label>
+                        <select name="to_location_id" id="quickPurchaseLocSelect" required
+                                class="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-900">
+                            {% for loc in locations %}
+                                <option value="{{ loc.id }}">{{ loc.name }} ({{ loc.location_type }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold uppercase tracking-wider text-rose-950 mb-1">
+                            3. Pay From Wallet (Outflow) *
+                        </label>
+                        <select name="wallet_id" required
+                                class="w-full rounded-lg border border-rose-300 px-3 py-2.5 bg-white text-sm font-semibold">
+                            {% for w in wallets %}
+                                <option value="{{ w.id }}">{{ w.name }} (${{ "{:,.2f}".format(w.balance) }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Purchase Multi-Product Rows -->
+                <div>
+                    <div class="flex items-center justify-between mb-2">
+                        <div>
+                            <label class="text-xs font-bold uppercase tracking-wider text-slate-500">Purchased Products</label>
+                            <span class="ml-2 text-[11px] text-slate-400">Type SKU or product name to add items</span>
+                        </div>
+                        <button type="button" onclick="addQuickPurchaseRow()"
+                                class="text-xs font-semibold text-emerald-700 hover:text-emerald-900 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg transition">
+                            + Add Another Product
+                        </button>
+                    </div>
+
+                    <div class="hidden sm:grid sm:grid-cols-12 gap-2 px-2.5 pb-1 text-[11px] font-semibold uppercase text-slate-400">
+                        <div class="col-span-6">Product (Search by SKU or Name)</div>
+                        <div class="col-span-2 text-center">Qty</div>
+                        <div class="col-span-3 text-right">Unit Cost ($)</div>
+                        <div class="col-span-1 text-right">Del</div>
+                    </div>
+
+                    <div id="purchaseItemsContainer" class="space-y-2.5"></div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div class="bg-amber-50/70 border border-amber-200 rounded-xl p-3">
+                        <label class="block text-xs font-bold uppercase tracking-wider text-amber-900 mb-1">Ship Fee / Freight ($)</label>
+                        <input type="number" step="0.01" min="0" name="ship_fee" id="qpShipFeeInput" value="0.00"
+                               oninput="recalcQuickPurchaseTotals()"
+                               class="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-bold text-slate-900">
+                    </div>
+                    <div class="sm:col-span-2 flex flex-col justify-center">
+                        <label class="block text-xs font-medium text-slate-600 mb-1">Invoice Reference / Notes</label>
+                        <input type="text" name="notes" placeholder="e.g. Container invoice #901"
+                               class="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm">
+                    </div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div class="flex flex-wrap items-center gap-6">
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-slate-400 block">Products Subtotal</span>
+                            <span id="qpProductsSubtotal" class="text-lg font-bold text-slate-800">$0.00</span>
+                        </div>
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-amber-600 block">+ Ship Fee</span>
+                            <span id="qpShipFeeDisplay" class="text-lg font-bold text-amber-600">$0.00</span>
+                        </div>
+                        <div>
+                            <span class="text-[11px] uppercase font-bold text-rose-600 block">= Total Wallet Outflow</span>
+                            <span id="qpGrandTotal" class="text-2xl font-extrabold text-slate-900">$0.00</span>
+                        </div>
+                    </div>
+                    <button type="submit" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-6 py-3 rounded-xl shadow-sm transition text-sm">
+                        Receive Purchase &amp; Deduct Wallet
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Audit Log of Movements -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-100">
+            <h2 class="font-bold text-slate-900 text-sm">Stock Movement &amp; Adjustment Ledger</h2>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-200">
+                    <tr>
+                        <th class="px-4 py-3">Date (UTC)</th>
+                        <th class="px-4 py-3">Type</th>
+                        <th class="px-4 py-3">Product</th>
+                        <th class="px-4 py-3">From Location</th>
+                        <th class="px-4 py-3">To Location</th>
+                        <th class="px-4 py-3 text-right">Qty</th>
+                        <th class="px-4 py-3 text-right">Unit Cost</th>
+                        <th class="px-4 py-3">Notes / Supplier</th>
+                        <th class="px-4 py-3 text-right">Print</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-sm">
+                    {% for m in history %}
+                    <tr class="hover:bg-slate-50">
+                        <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ m.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                        <td class="px-4 py-3">
+                            <span class="px-2 py-0.5 rounded text-xs font-semibold
+                                {% if m.movement_type == 'PURCHASE' %}bg-emerald-50 text-emerald-700
+                                {% elif m.movement_type == 'TRANSFER' %}bg-indigo-50 text-indigo-700
+                                {% elif m.movement_type == 'SALE' %}bg-sky-50 text-sky-700
+                                {% else %}bg-rose-50 text-rose-700{% endif %}">
+                                {{ m.movement_type.replace('_', ' ') }}
+                            </span>
+                        </td>
+                        <td class="px-4 py-3 font-medium text-slate-900">{{ m.product.sku }} — {{ m.product.name }}</td>
+                        <td class="px-4 py-3 text-slate-600">{{ m.from_location.name if m.from_location else '—' }}</td>
+                        <td class="px-4 py-3 text-slate-600">{{ m.to_location.name if m.to_location else '—' }}</td>
+                        <td class="px-4 py-3 text-right font-bold text-slate-900">{{ m.quantity }}</td>
+                        <td class="px-4 py-3 text-right text-slate-600">${{ "{:,.2f}".format(m.unit_cost) }}</td>
+                        <td class="px-4 py-3 text-xs text-slate-500">
+                            {{ m.notes }}
+                            {% if m.supplier %}<span class="block text-indigo-600">Supplier: {{ m.supplier.name }}</span>{% endif %}
+                        </td>
+                        <td class="px-4 py-3 text-right whitespace-nowrap">
+                            {% if m.movement_type == 'TRANSFER' and m.id in row_transfer_keys %}
+                            <button type="button" onclick="openTransferModal('{{ row_transfer_keys[m.id] }}', false)"
+                                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-[11px] transition">
+                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                                <span>Print</span>
+                            </button>
+                            {% else %}
+                            <span class="text-xs text-slate-300">—</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <td colspan="9" class="px-4 py-8 text-center text-slate-400">No stock movements recorded yet.</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- Print-Ready Transfer Dispatch Note Popup Modal -->
+<div id="transferPrintModal" class="hidden fixed inset-0 z-50 bg-slate-900/60 overflow-y-auto p-4 sm:p-6">
+    <div id="transferModalSheet" class="max-w-3xl mx-auto bg-white rounded-2xl shadow-2xl border border-slate-200 p-6 sm:p-10 relative">
+        <!-- Modal Controls (Hidden when printing) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-4 mb-6 border-b border-slate-200 no-print">
+            <span id="trfModalSubtitle" class="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Stock Transfer Dispatch Note — Print Preview
+            </span>
             <div class="flex items-center gap-2">
-                <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-                <h2 class="text-sm font-bold text-slate-900">Quick Supplier Purchase</h2>
+                <button type="button" onclick="printTransferPopup()"
+                        class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                    <span>Print / Save PDF</span>
+                </button>
+                <button type="button" onclick="closeTransferModal()"
+                        class="px-3.5 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition">
+                    Close
+                </button>
             </div>
-            <a href="{{ url_for('purchases') }}" class="text-xs font-semibold text-emerald-700 hover:underline">
-                Multi-Item PO &rarr;
-            </a>
         </div>
-        <form action="{{ url_for('movements') }}" method="POST" class="space-y-2.5 text-sm">
-            <input type="hidden" name="movement_type" value="PURCHASE">
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Supplier (Proveedor) *</label>
-                <select name="supplier_id" required class="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white text-xs font-medium">
-                    {% for s in suppliers %}
-                        <option value="{{ s.id }}">{{ s.name }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Product *</label>
-                <select name="product_id" required class="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white text-xs font-medium">
-                    {% for p in products %}
-                        <option value="{{ p.id }}">{{ p.sku }} — {{ p.name }} (${{ "{:.2f}".format(p.cost) }})</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Target Location *</label>
-                <select name="to_location_id" required class="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white text-xs font-medium">
-                    {% for loc in locations %}
-                        <option value="{{ loc.id }}">{{ loc.name }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div class="grid grid-cols-3 gap-2">
-                <div>
-                    <label class="block text-xs font-medium text-slate-600 mb-1">Qty *</label>
-                    <input type="number" name="quantity" min="1" required placeholder="10"
-                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-600 mb-1">Unit Cost ($)</label>
-                    <input type="number" step="0.01" min="0" name="unit_cost" placeholder="Default"
-                           class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-amber-800 mb-1">Ship Fee ($)</label>
-                    <input type="number" step="0.01" min="0" name="ship_fee" value="0.00"
-                           class="w-full rounded-lg border border-amber-300 bg-amber-50/40 px-2.5 py-1.5 text-xs font-semibold">
-                </div>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Pay From Wallet (Outflow) *</label>
-                <select name="wallet_id" required class="w-full rounded-lg border border-slate-300 px-3 py-1.5 bg-white text-xs font-medium">
-                    {% for w in wallets %}
-                        <option value="{{ w.id }}">{{ w.name }} (${{ "{:,.2f}".format(w.balance) }})</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Notes</label>
-                <input type="text" name="notes" placeholder="e.g. Container invoice #901"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs">
-            </div>
-            <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2 px-4 rounded-lg transition text-xs">
-                Receive Purchase &amp; Deduct Wallet
-            </button>
-        </form>
-    </div>
 
-    <!-- 2. Inter-Location Transfer -->
-    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex items-center gap-2 mb-3">
-            <span class="w-2.5 h-2.5 rounded-full bg-indigo-500"></span>
-            <h2 class="text-sm font-bold text-slate-900">Inter-Location Transfer</h2>
-        </div>
-        <form action="{{ url_for('movements') }}" method="POST" class="space-y-3 text-sm">
-            <input type="hidden" name="movement_type" value="TRANSFER">
+        <!-- Transfer Header -->
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-6 pb-6 border-b-2 border-slate-900">
             <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Product *</label>
-                <select name="product_id" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    {% for p in products %}
-                        <option value="{{ p.id }}">{{ p.sku }} — {{ p.name }}</option>
-                    {% endfor %}
-                </select>
+                <div class="flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center font-extrabold text-lg">
+                        RI
+                    </div>
+                    <div>
+                        <h2 class="text-2xl font-extrabold tracking-tight text-slate-900 leading-none">RusaImport</h2>
+                        <p class="text-xs text-slate-500 mt-0.5">Internal Stock Transfer Dispatch Note (Guía de Transferencia)</p>
+                    </div>
+                </div>
             </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Origin Location (Deduct From) *</label>
-                <select name="from_location_id" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    {% for loc in locations %}
-                        <option value="{{ loc.id }}">{{ loc.name }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Destination Location (Add To) *</label>
-                <select name="to_location_id" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    {% for loc in locations %}
-                        <option value="{{ loc.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ loc.name }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Quantity to Transfer *</label>
-                <input type="number" name="quantity" min="1" required placeholder="5"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-            </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Dispatch Guide / Notes</label>
-                <input type="text" name="notes" placeholder="e.g. Internal transfer to showroom"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-            </div>
-            <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-lg transition text-sm">
-                Execute Transfer
-            </button>
-        </form>
-    </div>
 
-    <!-- 3. Loss / Shrinkage Adjustment -->
-    <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-        <div class="flex items-center gap-2 mb-3">
-            <span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
-            <h2 class="text-sm font-bold text-slate-900">Inventory Loss / Adjustment</h2>
+            <div class="sm:text-right">
+                <span class="inline-block px-2.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                    Transfer Order
+                </span>
+                <p id="trfRefDisplay" class="text-lg font-extrabold font-mono text-slate-900 mt-1.5"></p>
+                <p class="text-xs text-slate-500 mt-1">Date: <strong id="trfDateDisplay" class="text-slate-800"></strong></p>
+            </div>
         </div>
-        <form action="{{ url_for('movements') }}" method="POST" class="space-y-3 text-sm">
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Adjustment Reason *</label>
-                <select name="movement_type" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    <option value="LOSS_DAMAGE">Damage / Defective Unit (Avería)</option>
-                    <option value="LOSS_EXPIRATION">Expiration / Obsolescence (Vencimiento)</option>
-                    <option value="LOSS_DONATION">Donation / Promotional Sample (Donación)</option>
-                </select>
+
+        <!-- Origin & Destination Box -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-6 py-5 border-b border-slate-200 text-xs">
+            <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Origin Location (Desde)</span>
+                <p id="trfFromLoc" class="text-sm font-bold text-slate-900 mt-1"></p>
+                <p id="trfFromAddr" class="text-slate-500 mt-0.5"></p>
             </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Product *</label>
-                <select name="product_id" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    {% for p in products %}
-                        <option value="{{ p.id }}">{{ p.sku }} — {{ p.name }}</option>
-                    {% endfor %}
-                </select>
+            <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Destination Location (Hacia)</span>
+                <p id="trfToLoc" class="text-sm font-bold text-slate-900 mt-1"></p>
+                <p id="trfToAddr" class="text-slate-500 mt-0.5"></p>
             </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Deduct From Location *</label>
-                <select name="from_location_id" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white text-sm">
-                    {% for loc in locations %}
-                        <option value="{{ loc.id }}">{{ loc.name }}</option>
-                    {% endfor %}
-                </select>
+        </div>
+
+        <div class="py-3 text-xs text-slate-600 border-b border-slate-200">
+            <span class="font-bold uppercase tracking-wider text-[10px] text-slate-400 mr-2">Dispatch Notes:</span>
+            <span id="trfNotesDisplay" class="text-slate-800 font-medium"></span>
+        </div>
+
+        <!-- Itemized Transfer Table -->
+        <div class="py-5">
+            <table class="w-full text-left border-collapse text-xs">
+                <thead>
+                    <tr class="border-b-2 border-slate-900 text-slate-600 uppercase tracking-wider">
+                        <th class="py-2.5 pr-3">SKU</th>
+                        <th class="py-2.5 pr-3">Product Name</th>
+                        <th class="py-2.5 px-3">Category</th>
+                        <th class="py-2.5 px-3 text-center">Qty Transferred</th>
+                        <th class="py-2.5 px-3 text-right">Unit Cost</th>
+                        <th class="py-2.5 pl-3 text-right">Total Value</th>
+                    </tr>
+                </thead>
+                <tbody id="trfItemsBody" class="divide-y divide-slate-200 text-sm"></tbody>
+            </table>
+        </div>
+
+        <!-- Transfer Totals -->
+        <div class="flex justify-end pt-4 border-t-2 border-slate-900">
+            <div class="w-full sm:w-72 space-y-1.5 text-sm">
+                <div class="flex justify-between text-slate-600">
+                    <span>Total SKUs</span>
+                    <span id="trfSkuCount" class="font-semibold text-slate-900"></span>
+                </div>
+                <div class="flex justify-between text-slate-600">
+                    <span>Total Units Transferred</span>
+                    <span id="trfTotalUnits" class="font-extrabold text-slate-900"></span>
+                </div>
+                <div class="flex justify-between items-center pt-2 border-t border-slate-300 text-base font-extrabold text-slate-900">
+                    <span>Total Cost Value (USD)</span>
+                    <span id="trfTotalValue"></span>
+                </div>
             </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Quantity Lost / Adjusted *</label>
-                <input type="number" name="quantity" min="1" required placeholder="1"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+        </div>
+
+        <!-- Warehouse Signature Lines -->
+        <div class="grid grid-cols-2 gap-10 mt-12 pt-6 text-xs text-slate-600">
+            <div class="border-t border-slate-400 pt-2 text-center">
+                <p class="font-bold text-slate-800">Dispatched By (Entregado por)</p>
+                <p class="text-[11px] text-slate-400 mt-0.5">Name, Signature &amp; Date</p>
             </div>
-            <div>
-                <label class="block text-xs font-medium text-slate-600 mb-1">Audit Explanation *</label>
-                <input type="text" name="notes" required placeholder="Reason for write-off"
-                       class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            <div class="border-t border-slate-400 pt-2 text-center">
+                <p class="font-bold text-slate-800">Received By (Recibido por)</p>
+                <p class="text-[11px] text-slate-400 mt-0.5">Name, Signature &amp; Date</p>
             </div>
-            <button type="submit" class="w-full bg-rose-600 hover:bg-rose-700 text-white font-semibold py-2 px-4 rounded-lg transition text-sm">
-                Record Stock Write-Off
-            </button>
-        </form>
+        </div>
     </div>
 </div>
 
-<!-- Audit Log of Movements -->
-<div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-slate-100">
-        <h2 class="font-bold text-slate-900 text-sm">Stock Movement &amp; Adjustment Ledger</h2>
-    </div>
-    <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
-            <thead class="bg-slate-50 text-slate-500 uppercase border-b border-slate-200">
-                <tr>
-                    <th class="px-4 py-3">Date (UTC)</th>
-                    <th class="px-4 py-3">Type</th>
-                    <th class="px-4 py-3">Product</th>
-                    <th class="px-4 py-3">From Location</th>
-                    <th class="px-4 py-3">To Location</th>
-                    <th class="px-4 py-3 text-right">Qty</th>
-                    <th class="px-4 py-3 text-right">Unit Cost</th>
-                    <th class="px-4 py-3">Notes / Supplier</th>
-                </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100 text-sm">
-                {% for m in history %}
-                <tr class="hover:bg-slate-50">
-                    <td class="px-4 py-3 text-xs text-slate-500">{{ m.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
-                    <td class="px-4 py-3">
-                        <span class="px-2 py-0.5 rounded text-xs font-semibold
-                            {% if m.movement_type == 'PURCHASE' %}bg-emerald-50 text-emerald-700
-                            {% elif m.movement_type == 'TRANSFER' %}bg-indigo-50 text-indigo-700
-                            {% elif m.movement_type == 'SALE' %}bg-sky-50 text-sky-700
-                            {% else %}bg-rose-50 text-rose-700{% endif %}">
-                            {{ m.movement_type.replace('_', ' ') }}
-                        </span>
-                    </td>
-                    <td class="px-4 py-3 font-medium text-slate-900">{{ m.product.sku }} — {{ m.product.name }}</td>
-                    <td class="px-4 py-3 text-slate-600">{{ m.from_location.name if m.from_location else '—' }}</td>
-                    <td class="px-4 py-3 text-slate-600">{{ m.to_location.name if m.to_location else '—' }}</td>
-                    <td class="px-4 py-3 text-right font-bold text-slate-900">{{ m.quantity }}</td>
-                    <td class="px-4 py-3 text-right text-slate-600">${{ "{:,.2f}".format(m.unit_cost) }}</td>
-                    <td class="px-4 py-3 text-xs text-slate-500">
-                        {{ m.notes }}
-                        {% if m.supplier %}<span class="block text-indigo-600">Supplier: {{ m.supplier.name }}</span>{% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-</div>
+<script src="{{ url_for('static', filename='js/searchable_product.js') }}"></script>
+<script>
+    const MOV_PRODUCTS = {{ products_data | default([]) | tojson }};
+    const MOV_STOCK_BY_LOC = {{ stock_by_loc | default({}) | tojson }};
+    const INITIAL_TAB = {{ active_tab | default('transfer') | tojson }};
+    const TRANSFER_BATCHES = {{ transfer_batches | default({}) | tojson }};
+
+    const TAB_META = {
+        transfer: {
+            activeBtnClasses: ['bg-indigo-600', 'text-white', 'shadow-sm'],
+            dotColor: 'bg-indigo-500',
+        },
+        loss: {
+            activeBtnClasses: ['bg-rose-600', 'text-white', 'shadow-sm'],
+            dotColor: 'bg-rose-500',
+        },
+        purchase: {
+            activeBtnClasses: ['bg-emerald-600', 'text-white', 'shadow-sm'],
+            dotColor: 'bg-emerald-500',
+        }
+    };
+
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function getLocStock(locSelectId, prodId) {
+        const sel = document.getElementById(locSelectId);
+        if (!sel) return 0;
+        const locMap = MOV_STOCK_BY_LOC[String(sel.value)] || {};
+        return locMap[String(prodId)] || 0;
+    }
+
+    function fmtMoney(val) {
+        return '$' + Number(val || 0).toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        });
+    }
+
+    function switchMovementTab(tabKey) {
+        document.querySelectorAll('.mov-panel').forEach(p => p.classList.add('hidden'));
+        const activePanel = document.getElementById(`panel-${tabKey}`);
+        if (activePanel) activePanel.classList.remove('hidden');
+
+        ['transfer', 'loss', 'purchase'].forEach(key => {
+            const btn = document.getElementById(`tabBtn-${key}`);
+            if (!btn) return;
+            const isActive = key === tabKey;
+            btn.className = 'mov-tab-btn flex-shrink-0 inline-flex items-center gap-2 px-3.5 sm:px-4 py-2.5 rounded-lg text-xs font-bold transition ' + (
+                isActive
+                    ? TAB_META[key].activeBtnClasses.join(' ')
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            );
+            const dot = btn.querySelector('span');
+            if (dot) {
+                dot.className = 'w-2 h-2 rounded-full ' + (isActive ? 'bg-white' : TAB_META[key].dotColor);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // PRINT TRANSFER POPUP MODAL
+    // ------------------------------------------------------------------
+    function populateAndShowTransferModal(batch, isDraft, triggerPrintImmediately) {
+        document.getElementById('trfModalSubtitle').textContent = isDraft
+            ? 'Stock Transfer Dispatch Note — Draft Print Preview (Not Yet Executed)'
+            : 'Stock Transfer Dispatch Note — Print Preview';
+        document.getElementById('trfRefDisplay').textContent = batch.ref;
+        document.getElementById('trfDateDisplay').textContent = batch.date;
+        document.getElementById('trfFromLoc').textContent = batch.from_location;
+        document.getElementById('trfFromAddr').textContent = batch.from_address || '';
+        document.getElementById('trfToLoc').textContent = batch.to_location;
+        document.getElementById('trfToAddr').textContent = batch.to_address || '';
+        document.getElementById('trfNotesDisplay').textContent = batch.notes || 'Inter-location stock transfer';
+
+        const tbody = document.getElementById('trfItemsBody');
+        tbody.innerHTML = batch.items.map(it => `
+            <tr>
+                <td class="py-2.5 pr-3 font-mono text-xs font-bold text-slate-700 whitespace-nowrap">${escapeHtml(it.sku)}</td>
+                <td class="py-2.5 pr-3 font-medium text-slate-900">${escapeHtml(it.name)}</td>
+                <td class="py-2.5 px-3 text-xs text-slate-600">${escapeHtml(it.category || 'General')}</td>
+                <td class="py-2.5 px-3 text-center font-extrabold text-slate-900">${it.quantity}</td>
+                <td class="py-2.5 px-3 text-right text-slate-700 whitespace-nowrap">${fmtMoney(it.unit_cost)}</td>
+                <td class="py-2.5 pl-3 text-right font-bold text-slate-900 whitespace-nowrap">${fmtMoney(it.line_value)}</td>
+            </tr>
+        `).join('');
+
+        document.getElementById('trfSkuCount').textContent = `${batch.items.length} product(s)`;
+        document.getElementById('trfTotalUnits').textContent = `${batch.total_units} unit(s)`;
+        document.getElementById('trfTotalValue').textContent = fmtMoney(batch.total_value);
+
+        document.getElementById('transferPrintModal').classList.remove('hidden');
+        document.body.classList.add('printing-transfer');
+
+        if (triggerPrintImmediately) {
+            setTimeout(() => window.print(), 120);
+        }
+    }
+
+    function openTransferModal(refKey, triggerPrintImmediately) {
+        const batch = TRANSFER_BATCHES[String(refKey)];
+        if (!batch) return;
+        populateAndShowTransferModal(batch, false, triggerPrintImmediately);
+    }
+
+    function openDraftTransferModal() {
+        const fromSel = document.getElementById('transferFromLocationSelect');
+        const toSel = document.getElementById('transferToLocationSelect');
+        const notesVal = (document.getElementById('transferNotesInput')?.value || '').trim();
+
+        const items = [];
+        let totalUnits = 0;
+        let totalValue = 0;
+
+        document.querySelectorAll('#transferItemsContainer .transfer-line').forEach(row => {
+            const host = row.querySelector('.transfer-picker-host');
+            const prod = host && host._productPicker ? host._productPicker.getSelected() : null;
+            const qty = parseInt(row.querySelector('.transfer-qty-input').value, 10) || 0;
+            if (prod && qty > 0) {
+                const lineVal = qty * Number(prod.cost || 0);
+                totalUnits += qty;
+                totalValue += lineVal;
+                items.push({
+                    sku: prod.sku,
+                    name: prod.name,
+                    category: prod.category || 'General',
+                    quantity: qty,
+                    unit_cost: Number(prod.cost || 0),
+                    line_value: lineVal,
+                });
+            }
+        });
+
+        if (items.length === 0) {
+            alert('Please select at least one product and quantity to preview/print the transfer.');
+            return;
+        }
+
+        const draftBatch = {
+            ref: 'TRF-DRAFT',
+            date: new Date().toLocaleString(),
+            from_location: fromSel && fromSel.options[fromSel.selectedIndex] ? fromSel.options[fromSel.selectedIndex].text : '—',
+            from_address: '',
+            to_location: toSel && toSel.options[toSel.selectedIndex] ? toSel.options[toSel.selectedIndex].text : '—',
+            to_address: '',
+            notes: notesVal || 'Inter-location stock transfer (Draft Preview)',
+            total_units: totalUnits,
+            total_value: totalValue,
+            items: items,
+        };
+        populateAndShowTransferModal(draftBatch, true, false);
+    }
+
+    function printTransferPopup() {
+        document.body.classList.add('printing-transfer');
+        window.print();
+    }
+
+    function closeTransferModal() {
+        document.getElementById('transferPrintModal').classList.add('hidden');
+        document.body.classList.remove('printing-transfer');
+    }
+
+    document.getElementById('transferPrintModal').addEventListener('click', function (e) {
+        if (e.target === this) closeTransferModal();
+    });
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !document.getElementById('transferPrintModal').classList.contains('hidden')) {
+            closeTransferModal();
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // 1. MULTI-PRODUCT TRANSFER ROWS
+    // ------------------------------------------------------------------
+    function addTransferRow() {
+        const container = document.getElementById('transferItemsContainer');
+        const row = document.createElement('div');
+        row.className = 'transfer-line grid grid-cols-12 gap-2.5 items-center bg-slate-50 p-2.5 rounded-xl border border-slate-200';
+
+        row.innerHTML = `
+            <div class="col-span-12 sm:col-span-9 transfer-picker-host"></div>
+            <div class="col-span-9 sm:col-span-2">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Transfer Qty</label>
+                <input type="number" name="quantity[]" value="1" min="1" required oninput="recalcTransferTotals()"
+                       class="transfer-qty-input w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-center font-bold text-slate-900" placeholder="Qty">
+            </div>
+            <div class="col-span-3 sm:col-span-1 text-right self-end sm:self-center">
+                <button type="button" onclick="removeRow(this, 'transferItemsContainer', '.transfer-line', recalcTransferTotals)" title="Remove product"
+                        class="text-rose-500 hover:text-rose-700 font-bold px-2.5 py-2 text-base">&times;</button>
+            </div>
+        `;
+        container.appendChild(row);
+
+        const host = row.querySelector('.transfer-picker-host');
+        RusaProductPicker.create({
+            container: host,
+            products: MOV_PRODUCTS,
+            inputName: 'product_id[]',
+            placeholder: 'Search product by SKU or name...',
+            showPrice: false,
+            showStock: true,
+            onlyInStock: true,
+            required: true,
+            getStock: (prodId) => getLocStock('transferFromLocationSelect', prodId),
+            onSelect: (prod) => {
+                const qtyInput = row.querySelector('.transfer-qty-input');
+                if (prod) {
+                    const avail = getLocStock('transferFromLocationSelect', prod.id);
+                    if (avail > 0) qtyInput.max = String(avail); else qtyInput.removeAttribute('max');
+                } else {
+                    qtyInput.removeAttribute('max');
+                }
+                recalcTransferTotals();
+            }
+        });
+        recalcTransferTotals();
+    }
+
+    function recalcTransferTotals() {
+        const rows = document.querySelectorAll('#transferItemsContainer .transfer-line');
+        let units = 0;
+        rows.forEach(r => {
+            units += parseInt(r.querySelector('.transfer-qty-input').value, 10) || 0;
+        });
+        document.getElementById('transferRowsCount').textContent = `${rows.length} line${rows.length !== 1 ? 's' : ''}`;
+        document.getElementById('transferTotalUnits').textContent = units.toLocaleString();
+    }
+
+    function refreshTransferPickers() {
+        document.querySelectorAll('.transfer-picker-host').forEach(host => {
+            if (host._productPicker) host._productPicker.refresh();
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 2. MULTI-PRODUCT LOSS / ADJUSTMENT ROWS
+    // ------------------------------------------------------------------
+    function addLossRow() {
+        const container = document.getElementById('lossItemsContainer');
+        const row = document.createElement('div');
+        row.className = 'loss-line grid grid-cols-12 gap-2.5 items-center bg-slate-50 p-2.5 rounded-xl border border-slate-200';
+
+        row.innerHTML = `
+            <div class="col-span-12 sm:col-span-9 loss-picker-host"></div>
+            <div class="col-span-9 sm:col-span-2">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Qty Lost</label>
+                <input type="number" name="quantity[]" value="1" min="1" required oninput="recalcLossTotals()"
+                       class="loss-qty-input w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-center font-bold text-slate-900" placeholder="Qty">
+            </div>
+            <div class="col-span-3 sm:col-span-1 text-right self-end sm:self-center">
+                <button type="button" onclick="removeRow(this, 'lossItemsContainer', '.loss-line', recalcLossTotals)" title="Remove product"
+                        class="text-rose-500 hover:text-rose-700 font-bold px-2.5 py-2 text-base">&times;</button>
+            </div>
+        `;
+        container.appendChild(row);
+
+        const host = row.querySelector('.loss-picker-host');
+        RusaProductPicker.create({
+            container: host,
+            products: MOV_PRODUCTS,
+            inputName: 'product_id[]',
+            placeholder: 'Search product by SKU or name...',
+            showPrice: false,
+            showStock: true,
+            onlyInStock: true,
+            required: true,
+            getStock: (prodId) => getLocStock('lossFromLocationSelect', prodId),
+            onSelect: (prod) => {
+                const qtyInput = row.querySelector('.loss-qty-input');
+                if (prod) {
+                    const avail = getLocStock('lossFromLocationSelect', prod.id);
+                    if (avail > 0) qtyInput.max = String(avail); else qtyInput.removeAttribute('max');
+                } else {
+                    qtyInput.removeAttribute('max');
+                }
+                recalcLossTotals();
+            }
+        });
+        recalcLossTotals();
+    }
+
+    function recalcLossTotals() {
+        const rows = document.querySelectorAll('#lossItemsContainer .loss-line');
+        let units = 0;
+        rows.forEach(r => {
+            units += parseInt(r.querySelector('.loss-qty-input').value, 10) || 0;
+        });
+        document.getElementById('lossRowsCount').textContent = `${rows.length} line${rows.length !== 1 ? 's' : ''}`;
+        document.getElementById('lossTotalUnits').textContent = units.toLocaleString();
+    }
+
+    function refreshLossPickers() {
+        document.querySelectorAll('.loss-picker-host').forEach(host => {
+            if (host._productPicker) host._productPicker.refresh();
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 3. MULTI-PRODUCT QUICK PURCHASE ROWS
+    // ------------------------------------------------------------------
+    function addQuickPurchaseRow() {
+        const container = document.getElementById('purchaseItemsContainer');
+        const row = document.createElement('div');
+        row.className = 'qp-line grid grid-cols-12 gap-2.5 items-center bg-slate-50 p-2.5 rounded-xl border border-slate-200';
+
+        row.innerHTML = `
+            <div class="col-span-12 sm:col-span-6 qp-picker-host"></div>
+            <div class="col-span-4 sm:col-span-2">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Qty</label>
+                <input type="number" name="quantity[]" value="1" min="1" required oninput="recalcQuickPurchaseTotals()"
+                       class="qp-qty-input w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-center font-bold" placeholder="Qty">
+            </div>
+            <div class="col-span-6 sm:col-span-3">
+                <label class="sm:hidden block text-[10px] font-bold uppercase text-slate-400 mb-0.5">Unit Cost ($)</label>
+                <input type="number" step="0.01" min="0" name="unit_cost[]" value="0.00" required oninput="recalcQuickPurchaseTotals()"
+                       class="qp-cost-input w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-right" placeholder="Unit Cost">
+            </div>
+            <div class="col-span-2 sm:col-span-1 text-right self-end sm:self-center">
+                <button type="button" onclick="removeRow(this, 'purchaseItemsContainer', '.qp-line', recalcQuickPurchaseTotals)" title="Remove product"
+                        class="text-rose-500 hover:text-rose-700 font-bold px-2.5 py-2 text-base">&times;</button>
+            </div>
+        `;
+        container.appendChild(row);
+
+        const host = row.querySelector('.qp-picker-host');
+        RusaProductPicker.create({
+            container: host,
+            products: MOV_PRODUCTS,
+            inputName: 'product_id[]',
+            placeholder: 'Search product by SKU or name...',
+            showPrice: false,
+            showCost: true,
+            showStock: true,
+            onlyInStock: false,
+            required: true,
+            getStock: (prodId) => getLocStock('quickPurchaseLocSelect', prodId),
+            onSelect: (prod) => {
+                const costInput = row.querySelector('.qp-cost-input');
+                if (prod) {
+                    costInput.value = Number(prod.cost).toFixed(2);
+                } else {
+                    costInput.value = '0.00';
+                }
+                recalcQuickPurchaseTotals();
+            }
+        });
+        recalcQuickPurchaseTotals();
+    }
+
+    function recalcQuickPurchaseTotals() {
+        let subtotal = 0;
+        document.querySelectorAll('#purchaseItemsContainer .qp-line').forEach(r => {
+            const qty = parseFloat(r.querySelector('.qp-qty-input').value) || 0;
+            const cost = parseFloat(r.querySelector('.qp-cost-input').value) || 0;
+            subtotal += qty * cost;
+        });
+        const shipFee = parseFloat(document.getElementById('qpShipFeeInput').value) || 0;
+        document.getElementById('qpProductsSubtotal').textContent = fmtMoney(subtotal);
+        document.getElementById('qpShipFeeDisplay').textContent = fmtMoney(shipFee);
+        document.getElementById('qpGrandTotal').textContent = fmtMoney(subtotal + shipFee);
+    }
+
+    function refreshPurchasePickers() {
+        document.querySelectorAll('.qp-picker-host').forEach(host => {
+            if (host._productPicker) host._productPicker.refresh();
+        });
+    }
+
+    function removeRow(btn, containerId, rowSelector, recalcFn) {
+        const container = document.getElementById(containerId);
+        if (container.querySelectorAll(rowSelector).length > 1) {
+            btn.closest(rowSelector).remove();
+            recalcFn();
+        }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+        addTransferRow();
+        addLossRow();
+        addQuickPurchaseRow();
+
+        document.getElementById('transferFromLocationSelect')?.addEventListener('change', refreshTransferPickers);
+        document.getElementById('lossFromLocationSelect')?.addEventListener('change', refreshLossPickers);
+        document.getElementById('quickPurchaseLocSelect')?.addEventListener('change', refreshPurchasePickers);
+
+        switchMovementTab(INITIAL_TAB || 'transfer');
+    });
+</script>
 {% endblock %}
